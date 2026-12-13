@@ -100,19 +100,21 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
 
         List<string> jsonFiles = await _directoryUtil.GetFilesByExtension(jsonSourceDirectory, ".json", recursive: false, cancellationToken).NoSync();
 
-        var latestFiles = jsonFiles
-            .Select(filePath => new
-            {
-                FilePath = filePath,
-                FileName = Path.GetFileName(filePath),
-                Match = _versionedJsonRegex.Match(Path.GetFileName(filePath))
-            })
-            .Where(x => x.Match.Success)
-            .GroupBy(x => x.Match.Groups["name"].Value, StringComparer.OrdinalIgnoreCase)
-            .Select(group => group.OrderByDescending(x => int.Parse(x.Match.Groups["version"].Value)).First())
-            .ToList();
+        var latestFiles = new Dictionary<string, (string FilePath, string FileName, int Version)>(StringComparer.OrdinalIgnoreCase);
+        foreach (string path in jsonFiles)
+        {
+            string fileName = Path.GetFileName(path);
+            Match match = _versionedJsonRegex.Match(fileName);
+            if (!match.Success)
+                continue;
 
-        foreach (var latestFile in latestFiles)
+            string name = match.Groups["name"].Value;
+            int version = int.Parse(match.Groups["version"].ValueSpan);
+            if (!latestFiles.TryGetValue(name, out var previous) || version > previous.Version)
+                latestFiles[name] = (path, fileName, version);
+        }
+
+        foreach (var latestFile in latestFiles.Values)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -177,9 +179,8 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
             {
                 try
                 {
-                    List<string> dirFiles = await _directoryUtil.GetFilesByExtension(dir, "", false, cancellationToken);
-                    List<string> subDirs = await _directoryUtil.GetAllDirectories(dir, cancellationToken);
-                    if (dirFiles.Count == 0 && subDirs.Count == 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!System.IO.Directory.EnumerateFileSystemEntries(dir).Any())
                     {
                         await _directoryUtil.Delete(dir, cancellationToken);
                         if (_logger.IsEnabled(LogLevel.Information))
