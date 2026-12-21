@@ -26,6 +26,11 @@ namespace Soenneker.Adyen.Runners.OpenApiClient.Utils;
 ///<inheritdoc cref="IFileOperationsUtil"/>
 public sealed class FileOperationsUtil : IFileOperationsUtil
 {
+    private static readonly Action<ILogger, string, Exception?> _fileDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted file: {FilePath}");
+    private static readonly Action<ILogger, string, Exception?> _directoryDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted empty directory: {DirectoryPath}");
+
     private static readonly Regex _versionedJsonRegex = new(@"^(?<name>.+)-v(?<version>\d+)\.json$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private readonly ILogger<FileOperationsUtil> _logger;
@@ -84,7 +89,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         await DeleteAllExceptCsproj(srcDirectory, cancellationToken);
 
         await _kiotaUtil.Generate(fixedFilePath, "AdyenOpenApiClient", Constants.Library, gitDirectory, cancellationToken).NoSync();
-        await _openApiFixer.SanitizeGeneratedEnumMembers(Path.Combine(gitDirectory, "src", Constants.Library), cancellationToken).NoSync();
+        await _openApiFixer.SanitizeGeneratedEnumMembers(srcDirectory, cancellationToken).NoSync();
 
         await BuildAndPush(gitDirectory, cancellationToken).NoSync();
     }
@@ -100,25 +105,13 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
 
         List<string> jsonFiles = await _directoryUtil.GetFilesByExtension(jsonSourceDirectory, ".json", recursive: false, cancellationToken).NoSync();
 
-        var latestFiles = new Dictionary<string, (string FilePath, string FileName, int Version)>(StringComparer.OrdinalIgnoreCase);
-        foreach (string path in jsonFiles)
-        {
-            string fileName = Path.GetFileName(path);
-            Match match = _versionedJsonRegex.Match(fileName);
-            if (!match.Success)
-                continue;
-
-            string name = match.Groups["name"].Value;
-            int version = int.Parse(match.Groups["version"].ValueSpan);
-            if (!latestFiles.TryGetValue(name, out var previous) || version > previous.Version)
-                latestFiles[name] = (path, fileName, version);
-        }
+        var latestFiles = SelectLatestFiles(jsonFiles);
 
         foreach (var latestFile in latestFiles.Values)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            string destinationPath = Path.Combine(targetDirectory, latestFile.FileName);
+            string destinationPath = Path.Join(targetDirectory.AsSpan(), Path.GetFileName(latestFile.FilePath.AsSpan()));
             // Repair source schemas before the merger validates the combined document.
             await _openApiFixer.Fix(latestFile.FilePath, destinationPath, cancellationToken).NoSync();
         }
@@ -126,6 +119,28 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         _logger.LogInformation("Selected and fixed {Count} latest versioned Adyen JSON files from {SourceDirectory}", latestFiles.Count, jsonSourceDirectory);
 
         return targetDirectory;
+    }
+
+    private static Dictionary<string, (string FilePath, int Version)> SelectLatestFiles(List<string> jsonFiles)
+    {
+        var latestFiles = new Dictionary<string, (string FilePath, int Version)>(StringComparer.OrdinalIgnoreCase);
+        var lookup = latestFiles.GetAlternateLookup<ReadOnlySpan<char>>();
+
+        foreach (string path in jsonFiles)
+        {
+            ReadOnlySpan<char> fileName = Path.GetFileName(path.AsSpan());
+            foreach (ValueMatch match in _versionedJsonRegex.EnumerateMatches(fileName))
+            {
+                ReadOnlySpan<char> stem = fileName[..(match.Length - ".json".Length)];
+                int separator = stem.LastIndexOf('-');
+                ReadOnlySpan<char> name = stem[..separator];
+                int version = int.Parse(stem[(separator + 2)..]);
+                if (!lookup.TryGetValue(name, out var previous) || version > previous.Version)
+                    lookup[name] = (path, version);
+            }
+        }
+
+        return latestFiles;
     }
 
     private static string NormalizeGitRepositoryUrl(string url)
@@ -161,8 +176,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                     try
                     {
                         await _fileUtil.Delete(file, ignoreMissing: true, log: false, cancellationToken);
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Deleted file: {FilePath}", file);
+                        _fileDeleted(_logger, file, null);
                     }
                     catch (Exception ex)
                     {
@@ -183,8 +197,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                     if (!System.IO.Directory.EnumerateFileSystemEntries(dir).Any())
                     {
                         await _directoryUtil.Delete(dir, cancellationToken);
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Deleted empty directory: {DirectoryPath}", dir);
+                        _directoryDeleted(_logger, dir, null);
                     }
                 }
                 catch (Exception ex)
