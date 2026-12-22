@@ -19,19 +19,16 @@ using Soenneker.Utils.Path.Abstract;
 using System.Collections.Generic;
 using Soenneker.OpenApi.Fixer.Abstract;
 using Soenneker.OpenApi.Merger.Abstract;
-using System.Text.RegularExpressions;
+using System.Runtime.InteropServices;
 
 namespace Soenneker.Adyen.Runners.OpenApiClient.Utils;
 
-///<inheritdoc cref="IFileOperationsUtil"/>
 public sealed class FileOperationsUtil : IFileOperationsUtil
 {
     private static readonly Action<ILogger, string, Exception?> _fileDeleted =
         LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted file: {FilePath}");
     private static readonly Action<ILogger, string, Exception?> _directoryDeleted =
         LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted empty directory: {DirectoryPath}");
-
-    private static readonly Regex _versionedJsonRegex = new(@"^(?<name>.+)-v(?<version>\d+)\.json$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private readonly ILogger<FileOperationsUtil> _logger;
     private readonly IConfiguration _configuration;
@@ -129,18 +126,42 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         foreach (string path in jsonFiles)
         {
             ReadOnlySpan<char> fileName = Path.GetFileName(path.AsSpan());
-            foreach (ValueMatch match in _versionedJsonRegex.EnumerateMatches(fileName))
-            {
-                ReadOnlySpan<char> stem = fileName[..(match.Length - ".json".Length)];
-                int separator = stem.LastIndexOf('-');
-                ReadOnlySpan<char> name = stem[..separator];
-                int version = int.Parse(stem[(separator + 2)..]);
-                if (!lookup.TryGetValue(name, out var previous) || version > previous.Version)
-                    lookup[name] = (path, version);
-            }
+            // A terminal LF was accepted by the original end anchor. Embedded LFs are not part of a name.
+            if (!fileName.IsEmpty && fileName[^1] == '\n')
+                fileName = fileName[..^1];
+
+            if (fileName.Length < 9 || !fileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            ReadOnlySpan<char> stem = fileName[..^5];
+            int separator = stem.LastIndexOf('-');
+            if (separator <= 0 || separator > stem.Length - 3 || stem[separator + 1] is not ('v' or 'V'))
+                continue;
+
+            ReadOnlySpan<char> name = stem[..separator];
+            ReadOnlySpan<char> digits = stem[(separator + 2)..];
+            if (name.Contains('\n') || !IsVersion(digits))
+                continue;
+
+            int version = int.Parse(digits);
+            ref var latest = ref CollectionsMarshal.GetValueRefOrAddDefault(lookup, name, out bool exists);
+            if (!exists || version > latest.Version)
+                latest = (path, version);
         }
 
         return latestFiles;
+    }
+
+    private static bool IsVersion(ReadOnlySpan<char> digits)
+    {
+        // Preserve the decimal-digit category of \d and int.Parse's overflow and format errors.
+        foreach (char digit in digits)
+        {
+            if (!char.IsDigit(digit))
+                return false;
+        }
+
+        return true;
     }
 
     private static string NormalizeGitRepositoryUrl(string url)
